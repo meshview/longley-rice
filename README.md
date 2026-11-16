@@ -199,6 +199,18 @@ python -I scripts/gen_fixtures.py ntia-build/ntia_driver tests/fixtures
 The cases come from a seeded generator, so this writes the same three files
 again.
 
+## Releasing
+
+A release goes to crates.io, and is tagged with its version as `Cargo.toml`
+has it, with no `v` (`0.1.0`): a plain tag, as the tag says all there is to
+say.
+
+```sh
+cargo publish
+git tag 0.1.0
+git push origin 0.1.0
+```
+
 ## Licence
 
 Copyright (C) 2026 Óscar García Amor.
@@ -209,5 +221,5 @@ domain in the United States and released worldwide for derivative works; the
 pyitm module reproduces pyitm, under the MIT licence. [NOTICE][notice] has
 both, with the acknowledgment and the statement of changes NTIA asks for.
 
-[license]: https://github.com/meshview/meshview/blob/master/longley-rice/LICENSE
-[notice]: https://github.com/meshview/meshview/blob/master/longley-rice/NOTICE
+[license]: https://github.com/meshview/longley-rice/blob/master/LICENSE
+[notice]: https://github.com/meshview/longley-rice/blob/master/NOTICE
