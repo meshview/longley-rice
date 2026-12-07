@@ -9,10 +9,12 @@ Usage:
 
 NTIA_DRIVER is scripts/ntia_driver.cpp compiled with NTIA's ITM v1.4 sources
 (see the README). pyitm 0.3 must be importable by the Python running this.
-Writes ntia.csv, pyitm.csv and pyitm_meshview.csv into the output directory.
+Writes ntia.csv, pyitm.csv, pyitm_meshview.csv and ntia_p2p.csv into the
+output directory.
 The cases come from a seeded generator, so the same inputs come out every time.
 """
 
+import math
 import random
 import subprocess
 import sys
@@ -248,6 +250,149 @@ def extra_pyitm_cases():
     return out
 
 
+# Point-to-point mode: its own seed, so that the area cases stay as they were.
+P2P_SEED = 20261207
+
+
+def pick_points(rng):
+    """Intervals in the profile: a few, some tens to a couple of hundred, or
+    up to 600."""
+    u = rng.random()
+    if u < 0.35:
+        return int(10 ** rng.uniform(0, 1.5))
+    if u < 0.8:
+        return rng.randint(30, 200)
+    return rng.randint(200, 600)
+
+
+def pick_resolution(rng):
+    if rng.random() < 0.4:
+        return rng.choice([10.0, 30.0, 90.0, 100.0, 250.0, 1000.0])
+    return r(10 ** rng.uniform(1, 3), 2)
+
+
+PROFILE_SHAPES = ["flat", "sea", "hills", "ridge", "slope", "plateau", "walk", "coast"]
+
+
+def pick_profile(rng, n):
+    """n + 1 elevations, to a tenth of a metre, of one of a few shapes."""
+    shape = rng.choice(PROFILE_SHAPES)
+    xs = [i / n for i in range(n + 1)]
+    if shape == "flat":
+        base = r(rng.uniform(0, 1500), 1)
+        z = [base for _ in xs]
+    elif shape == "sea":
+        z = [0.0 for _ in xs]
+    elif shape == "hills":
+        base = rng.uniform(0, 1200)
+        waves = [
+            (rng.uniform(5, 200), rng.uniform(0.5, 12), rng.uniform(0, 6.3)) for _ in range(3)
+        ]
+        z = [
+            base
+            + sum(a * math.sin(2 * math.pi * f * x + p) for a, f, p in waves)
+            + rng.uniform(-5, 5)
+            for x in xs
+        ]
+    elif shape == "ridge":
+        base = rng.uniform(0, 800)
+        h, c, w = rng.uniform(50, 900), rng.uniform(0.2, 0.8), rng.uniform(0.02, 0.2)
+        z = [base + h * math.exp(-(((x - c) / w) ** 2)) + rng.uniform(-3, 3) for x in xs]
+    elif shape == "slope":
+        a, b = rng.uniform(0, 1500), rng.uniform(0, 1500)
+        z = [a + (b - a) * x for x in xs]
+    elif shape == "plateau":
+        # High enough for the surface refractivity's warning and error.
+        base = rng.uniform(4000, 5600)
+        z = [base + rng.uniform(-30, 30) for _ in xs]
+    elif shape == "walk":
+        h = rng.uniform(-20, 800)
+        z = []
+        for _ in xs:
+            z.append(h)
+            h = max(-50.0, h + rng.gauss(0, 15))
+    else:  # coast: sea, then land rising from it
+        at = rng.uniform(0.1, 0.9)
+        rise = rng.uniform(50, 2000)
+        z = [0.0 if x < at else rise * (x - at) + rng.uniform(0, 10) for x in xs]
+    return [r(v, 1) + 0.0 for v in z]
+
+
+P2P_COLS = [
+    "kind",
+    "h_tx",
+    "h_rx",
+    "climate",
+    "n_0",
+    "f_mhz",
+    "pol",
+    "epsilon",
+    "sigma",
+    "mdvar",
+    "p1",
+    "p2",
+    "p3",
+    "xi",
+]
+
+
+def valid_p2p_case(rng):
+    c = valid_case(rng)
+    c["kind"] = "P" if c["kind"] == "T" else "Q"
+    for k in ("tx_site", "rx_site", "d_km", "delta_h"):
+        del c[k]
+    c["xi"] = pick_resolution(rng)
+    c["profile"] = pick_profile(rng, pick_points(rng))
+    return c
+
+
+P2P_BAD = [(f, v) for f, v in BAD if f not in ("d_km", "delta_h", "tx_site", "rx_site")]
+
+
+def p2p_grid():
+    rng = random.Random(P2P_SEED)
+    cases = [valid_p2p_case(rng) for _ in range(1200)]
+    for field, value in P2P_BAD:
+        for kind in "PQ":
+            c = valid_p2p_case(rng)
+            c["kind"] = kind
+            c[field] = value
+            if field == "epsilon" and value == 1.0:
+                c["pol"] = 0  # horizontal: the ground impedance check fails
+            cases.append(c)
+    return cases
+
+
+def run_ntia_p2p(driver, cases):
+    text = "".join(
+        ",".join(fmt(c[k]) for k in P2P_COLS) + "," + ",".join(fmt(z) for z in c["profile"]) + "\n"
+        for c in cases
+    )
+    out = subprocess.run([driver], input=text, capture_output=True, text=True, check=True)
+    rows = [line.split(",") for line in out.stdout.splitlines()]
+    assert len(rows) == len(cases)
+    return rows
+
+
+def write_p2p(driver, out_dir):
+    cases = p2p_grid()
+    rows = run_ntia_p2p(driver, cases)
+    with open(f"{out_dir}/ntia_p2p.csv", "w") as f:
+        f.write("# NTIA ITM v1.4 point-to-point mode (ITM_P2P_TLS_Ex for kind P, ITM_P2P_CR_Ex\n")
+        f.write("# for Q), compiled with g++ -O2 on x86_64 Linux. For Q, p1 = confidence, p2 =\n")
+        f.write("# reliability and p3 is not used. xi is the distance between the profile's\n")
+        f.write("# points, the last column its elevations from the transmitter to the receiver,\n")
+        f.write("# separated by spaces. loss_db, mode and delta_h are meaningful only when rtn\n")
+        f.write("# is 0 or 1; otherwise rtn is the error code. Generated by gen_fixtures.py.\n")
+        f.write(",".join(P2P_COLS + ["rtn", "warnings", "loss_db", "mode", "delta_h", "profile"]))
+        f.write("\n")
+        for c, parts in zip(cases, rows):
+            inputs = ",".join(fmt(c[k]) for k in P2P_COLS)
+            results = ",".join(parts[:5])
+            profile = " ".join(fmt(z) for z in c["profile"])
+            f.write(f"{inputs},{results},{profile}\n")
+
+
 def main():
     driver, out_dir = sys.argv[1], sys.argv[2]
     cases = grid()
@@ -311,6 +456,8 @@ def main():
                             pctConf=0.5,
                         )
                         f.write(f"{loss!r},{errnum}\n")
+
+    write_p2p(driver, out_dir)
 
 
 MESHVIEW_FREQS = [433.0, 868.0, 869.525, 907.0, 915.0, 2400.0]
