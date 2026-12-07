@@ -1,21 +1,64 @@
 # longley-rice
 
 The ITS Irregular Terrain Model (ITM), better known as the Longley-Rice
-model, in **area prediction mode**, in Rust, with no dependencies.
+model, in **area and point-to-point prediction modes**, in Rust, with no
+dependencies.
 
 ITM predicts the median and the variability of the basic transmission loss of
-a radio path between 20 MHz and 20 GHz over irregular terrain. Area mode needs
-no terrain profile: the terrain is described by a single irregularity figure,
-Δh, and the horizons are estimated from the antenna heights and how carefully
-the sites were chosen. That makes it the mode for coverage estimates, where
-all that is known is a distance.
+a radio path between 20 MHz and 20 GHz over irregular terrain, in one of two
+modes:
 
-This crate is a translation of the area-mode code of NTIA's reference
-implementation, [ITM version 1.4](https://github.com/NTIA/itm), and gives the
-same results as that C++: bit for bit on the cases it was checked against (see
-[Verification](#verification)). Point-to-point mode is not included.
+- **Point-to-point mode** takes the terrain profile between the terminals,
+  the elevations at equally spaced points, and reads the horizons, the
+  effective heights and the terrain irregularity from it. It is the mode for a
+  known path, as one drawn from a digital elevation model, and for coverage
+  maps made of many such paths.
+- **Area mode** needs no terrain profile: the terrain is described by a single
+  irregularity figure, Δh, and the horizons are estimated from the antenna
+  heights and how carefully the sites were chosen. It is the mode for
+  estimates where all that is known is a distance.
+
+This crate is a translation of NTIA's reference implementation,
+[ITM version 1.4](https://github.com/NTIA/itm), and gives the same results as
+that C++: bit for bit on the cases it was checked against (see
+[Verification](#verification)).
 
 ## Usage
+
+Point-to-point, between two points 20 km apart over a ridge, with the
+terrain's elevation every 100 m:
+
+```rust
+use longley_rice::{Climate, P2pParams, Polarization, Variability, VariabilityMode, p2p_cr};
+
+// 201 elevations in metres above the sea, from the transmitter to the receiver.
+let profile: Vec<f64> = (0..=200)
+    .map(|i| {
+        let x = f64::from(i) / 200.0;
+        120.0 + 300.0 * (-((x - 0.5) / 0.08).powi(2)).exp()
+    })
+    .collect();
+
+let params = P2pParams {
+    tx_height_m: 10.0,
+    rx_height_m: 2.0,
+    profile: &profile,
+    resolution_m: 100.0,
+    climate: Climate::ContinentalTemperate,
+    n_0: 301.0,
+    frequency_mhz: 868.0,
+    polarization: Polarization::Vertical,
+    epsilon: 15.0, // average ground
+    sigma: 0.005,
+    variability: Variability::new(VariabilityMode::Mobile),
+};
+
+// 50% confidence, 90% reliability.
+let loss = p2p_cr(&params, 50.0, 90.0).expect("valid inputs");
+println!("{:.1} dB over {} km", loss.loss_db, loss.intermediate.d_km);
+```
+
+Area mode, over 50 km of hilly ground:
 
 ```rust
 use longley_rice::{
@@ -43,23 +86,34 @@ let loss = area_cr(&params, 50.0, 90.0).expect("valid inputs");
 println!("{:.1} dB (warnings: {})", loss.loss_db, loss.warnings);
 ```
 
-The two entry points are NTIA's:
+The four entry points are NTIA's:
 
-- `area_tls(&params, time, location, situation)`: the quantiles as time,
-  location and situation percentages (`ITM_AREA_TLS_Ex`).
-- `area_cr(&params, confidence, reliability)`: as confidence and reliability
-  (`ITM_AREA_CR_Ex`), for the mobile and accidental modes of variability.
+- `p2p_tls(&params, time, location, situation)` and
+  `area_tls(&params, time, location, situation)`: the quantiles as time,
+  location and situation percentages (`ITM_P2P_TLS_Ex`, `ITM_AREA_TLS_Ex`).
+- `p2p_cr(&params, confidence, reliability)` and
+  `area_cr(&params, confidence, reliability)`: as confidence and reliability
+  (`ITM_P2P_CR_Ex`, `ITM_AREA_CR_Ex`), for the mobile and accidental modes of
+  variability.
 
-Both return a `Loss` with the basic transmission loss in dB, NTIA's warning
-flags and NTIA's intermediate values (horizons, effective heights, reference
-attenuation, free space loss, propagation mode), or an `Error` that mirrors
-NTIA's error codes (`Error::code` gives the number). The percentages are
-strictly between 0 and 100, as in NTIA's interface. Climate, polarization,
-siting and mode of variability are enums, with `TryFrom<i32>` for NTIA's codes.
+All return a `Loss` with the basic transmission loss in dB, NTIA's warning
+flags and NTIA's intermediate values (horizons, effective heights, terrain
+irregularity, surface refractivity, reference attenuation, free space loss,
+propagation mode), or an `Error` that mirrors NTIA's error codes
+(`Error::code` gives the number). The percentages are strictly between 0 and
+100, as in NTIA's interface. Climate, polarization, siting and mode of
+variability are enums, with `TryFrom<i32>` for NTIA's codes.
 
-## Two modes: NTIA and pyitm
+In point-to-point mode the profile is a slice of at least two elevations,
+from the transmitter to the receiver, `resolution_m` apart; anything shorter,
+or a resolution that is not a positive finite number, is refused with
+`Error::PathDistance`, which NTIA's code leaves to its caller. The elevations
+are read where they are, not copied, so a coverage map can make many calls
+over the same terrain cheaply.
 
-`area_tls` and `area_cr` are ITM as NTIA publishes it, and what to use.
+## NTIA and pyitm
+
+The four entry points above are ITM as NTIA publishes it, and what to use.
 
 `longley_rice::pyitm::area` is something else: a reproduction of the `area()`
 function of the Python package [pyitm](https://github.com/tmd224/pyitm) 0.3,
@@ -154,6 +208,20 @@ in `tests/fixtures`:
   platforms' maths libraries.
 - NTIA's own five area-mode cases (`area.csv` in NTIA's repository), to their
   stated 0.1 dB.
+- `ntia_p2p.csv`: 1250 point-to-point cases run through NTIA's C++
+  (`ITM_P2P_TLS_Ex` and `ITM_P2P_CR_Ex`), built and printed as above, over
+  seeded synthetic terrain profiles of 2 to 601 points, 10 m to 1 km apart:
+  flat land, sea, hills, a ridge, a slope, a high plateau, a random walk and a
+  coast. The rest of the inputs range as in `ntia.csv`, and 48 cases have one
+  invalid input each. On x86_64 Linux all 1196 losses, and the terrain
+  irregularity Δh of each, are bit-identical to NTIA's (max difference 0 dB),
+  with the same warning flags and propagation mode, and all 54 errors have
+  NTIA's code: the 48 invalid inputs and 6 surface refractivities out of
+  range, from the plateau's height or a path below the sea. The test accepts
+  up to 1e-10 dB, for other platforms' maths libraries.
+- NTIA's own five point-to-point cases (`p2p.csv` in NTIA's repository, with
+  their profiles from `pfls.csv`, copied as `ntia_pfls.csv`), to their stated
+  0.01 dB.
 - `pyitm.csv`: the same grid in pyitm's terms, plus inputs only pyitm takes,
   run through pyitm 0.3's `area()` on CPython 3.13: 4064 losses, all
   bit-identical, with the same `errnum`, and 17 exceptions, all matched.
@@ -184,32 +252,21 @@ mkdir ntia-build && cp ntia-itm/src/*.cpp ntia-itm/include/*.h ntia-build/
 sed -i 's#"\.\.\\include\\\(.*\)"#"\1"#' ntia-build/*.cpp
 sed -i 's#extern "C" __declspec(dllexport)#extern "C"#' ntia-build/itm.h
 cd ntia-build
-g++ -O2 -std=c++17 -I. ../scripts/ntia_driver.cpp itm_area.cpp \
+g++ -O2 -std=c++17 -I. ../scripts/ntia_driver.cpp itm_area.cpp itm_p2p.cpp \
     InitializePointToPoint.cpp InitializeArea.cpp LongleyRice.cpp \
     LineOfSightLoss.cpp DiffractionLoss.cpp FresnelIntegral.cpp \
     KnifeEdgeDiffraction.cpp SmoothEarthDiffraction.cpp H0Function.cpp \
     TroposcatterLoss.cpp Variability.cpp \
     InverseComplementaryCumulativeDistributionFunction.cpp FreeSpaceLoss.cpp \
-    ValidateInputs.cpp SigmaHFunction.cpp TerrainRoughness.cpp -o ntia_driver
+    ValidateInputs.cpp SigmaHFunction.cpp TerrainRoughness.cpp QuickPfl.cpp \
+    FindHorizons.cpp ComputeDeltaH.cpp LinearLeastSquaresFit.cpp -o ntia_driver
 cd ..
 # With pyitm 0.3 installed in this Python:
 python -I scripts/gen_fixtures.py ntia-build/ntia_driver tests/fixtures
 ```
 
-The cases come from a seeded generator, so this writes the same three files
-again.
-
-## Releasing
-
-A release goes to crates.io, and is tagged with its version as `Cargo.toml`
-has it, with no `v` (`0.1.0`): a plain tag, as the tag says all there is to
-say.
-
-```sh
-cargo publish
-git tag 0.1.0
-git push origin 0.1.0
-```
+The cases come from seeded generators, so this writes the same four files
+again. `ntia_pfls.csv` is NTIA's `pfls.csv` as it is.
 
 ## Licence
 
