@@ -35,6 +35,22 @@ Changes made to it, on 2026-11-11, by Óscar García Amor:
   error for that input instead of producing a meaningless loss.
 - The computation itself is unchanged, down to the order of the operations.
 
+Changes made to it, on 2026-12-07, by Óscar García Amor:
+
+- Point-to-point mode added: ITM_P2P_TLS_Ex and ITM_P2P_CR_Ex and the
+  functions they use besides those of area mode (QuickPfl, FindHorizons,
+  ComputeDeltaH and LinearLeastSquaresFit), translated from C++ to Rust.
+- The terrain profile is a slice of elevations and a resolution, read where it
+  is instead of copied into a PFL array. A profile of fewer than two points,
+  or a resolution that is not a positive finite number, is refused as a path
+  distance error; NTIA's code does not check either.
+- ComputeDeltaH's nth_element calls became a sort of the same differences from
+  the largest down, which leaves the same values where they are read.
+- The computation itself is unchanged, down to the order of the operations.
+
+The test fixture tests/fixtures/ntia_pfls.csv is NTIA's pfls.csv, the terrain
+profiles of their own point-to-point test cases, unchanged.
+
 NTIA's software is released as follows:
 
     SOFTWARE DISCLAIMER / RELEASE

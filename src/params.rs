@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Óscar García Amor <ogarcia@connectical.com>
 
-//! The inputs of an area prediction.
+//! The inputs of an area or point-to-point prediction.
 //!
 //! NTIA's interface takes every choice as an `int` and checks it at run time.
 //! Here each is an enum, so an invalid one cannot be passed at all; the
@@ -41,6 +41,50 @@ pub struct AreaParams {
     pub climate: Climate,
     /// Surface refractivity N_0, in N-units, from 250 to 400. 301 is the usual
     /// value for a continental temperate climate.
+    pub n_0: f64,
+    /// Carrier frequency, in MHz, from 20 to 20000; outside 40 to 10000 it is
+    /// flagged.
+    pub frequency_mhz: f64,
+    /// Polarization of both antennas.
+    pub polarization: Polarization,
+    /// Relative permittivity of the ground, at least 1. 15 for average ground,
+    /// 80 for sea water.
+    pub epsilon: f64,
+    /// Conductivity of the ground, in S/m, positive. 0.005 for average ground,
+    /// 5 for sea water.
+    pub sigma: f64,
+    /// Which kinds of variability the quantiles describe.
+    pub variability: Variability,
+}
+
+/// The parameters of a point-to-point prediction, everything but the
+/// percentages that say which quantile of the loss is wanted.
+///
+/// Point-to-point mode reads the terrain between the terminals from its
+/// profile: the horizons, the effective heights and the irregularity Δh all
+/// come from it, and so does the height of the path above the sea, which
+/// scales the surface refractivity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct P2pParams<'a> {
+    /// Structural height of the transmitter's antenna above the ground, in
+    /// metres. Valid from 0.5 to 3000; outside 1 to 1000 it is flagged.
+    pub tx_height_m: f64,
+    /// Structural height of the receiver's antenna above the ground, in
+    /// metres, with the same range as the transmitter's.
+    pub rx_height_m: f64,
+    /// The terrain's elevation above mean sea level, in metres, at equally
+    /// spaced points from the transmitter to the receiver, both included: at
+    /// least two points. The path is as long as the points are apart times
+    /// one less than their number.
+    pub profile: &'a [f64],
+    /// Distance between consecutive points of the profile, in metres,
+    /// positive.
+    pub resolution_m: f64,
+    /// The radio climate.
+    pub climate: Climate,
+    /// Refractivity N_0 at sea level, in N-units, from 250 to 400; scaled by
+    /// the height of the path to get the surface refractivity. 301 is the
+    /// usual value for a continental temperate climate.
     pub n_0: f64,
     /// Carrier frequency, in MHz, from 20 to 20000; outside 40 to 10000 it is
     /// flagged.

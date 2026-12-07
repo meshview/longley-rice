@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Óscar García Amor <ogarcia@connectical.com>
 
-//! The model itself: the area-mode path of NTIA's ITM v1.4, function by
-//! function.
+//! The model itself: the area-mode and point-to-point paths of NTIA's ITM
+//! v1.4, function by function.
 //!
 //! The functions keep NTIA's names (in snake case), their structure and their
 //! order of operations, down to the order of the factors in a product, so that
@@ -22,8 +22,8 @@
 
 use crate::complex::Complex;
 use crate::{
-    AreaParams, Error, IntermediateValues, Loss, Polarization, PropagationMode, SitingCriteria,
-    Variability, VariabilityMode, Warnings,
+    AreaParams, Error, IntermediateValues, Loss, P2pParams, Polarization, PropagationMode,
+    SitingCriteria, Variability, VariabilityMode, Warnings,
 };
 use std::f64::consts::PI;
 use std::hint::black_box;
@@ -56,6 +56,48 @@ fn dim(x: f64, y: f64) -> f64 {
     if x > y { x - y } else { 0.0 }
 }
 
+// The same macros on ints, for ComputeDeltaH's indices.
+fn min_i(x: i32, y: i32) -> i32 {
+    if x < y { x } else { y }
+}
+
+fn max_i(x: i32, y: i32) -> i32 {
+    if x > y { x } else { y }
+}
+
+/// NTIA's MODE__P2P and MODE__AREA: which of the two the reference
+/// attenuation is computed for, which only the diffraction loss looks at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    PointToPoint,
+    Area,
+}
+
+/// A terrain profile in NTIA's PFL format, `pfl[0]` the number of intervals,
+/// `pfl[1]` their length and `pfl[2..]` the elevations, without copying the
+/// elevations into one array with the other two: `at(i)` is `pfl[i + 2]`.
+#[derive(Clone, Copy)]
+struct Pfl<'a> {
+    /// `pfl[0]`, as a double.
+    np: f64,
+    /// `pfl[1]`.
+    xi: f64,
+    /// `pfl[2..]`.
+    z: &'a [f64],
+}
+
+impl Pfl<'_> {
+    /// `(int)pfl[0]`.
+    fn np(&self) -> i32 {
+        self.np as i32
+    }
+
+    /// `pfl[i + 2]`.
+    fn at(&self, i: i32) -> f64 {
+        self.z[i as usize]
+    }
+}
+
 /// `ITM_AREA_TLS_Ex`, with the percentages already checked to be what TLS
 /// takes.
 pub(crate) fn area_tls(
@@ -68,7 +110,15 @@ pub(crate) fn area_tls(
     let mut warnings = Warnings::empty();
 
     // initial input validation check - some validation occurs later in calculations
-    validate_inputs(p, time, location, situation, &mut warnings)?;
+    validate_inputs(
+        [p.tx_height_m, p.rx_height_m],
+        p.n_0,
+        p.frequency_mhz,
+        p.epsilon,
+        p.sigma,
+        [time, location, situation],
+        &mut warnings,
+    )?;
 
     // additional area mode parameter validation checks
     if !(p.distance_km > 0.0 && p.distance_km.is_finite()) {
@@ -84,7 +134,7 @@ pub(crate) fn area_tls(
     let delta_h = p.delta_h_m;
 
     let (z_g, gamma_e, n_s) =
-        initialize_point_to_point(f_mhz, p.n_0, p.polarization, p.epsilon, p.sigma);
+        initialize_point_to_point(f_mhz, 0.0, p.n_0, p.polarization, p.epsilon, p.sigma);
     let (h_e, d_hzn, theta_hzn) = initialize_area(site_criteria, gamma_e, delta_h, h_meter);
 
     let d_meter = p.distance_km * 1000.0;
@@ -99,6 +149,7 @@ pub(crate) fn area_tls(
         delta_h,
         h_meter,
         d_meter,
+        Mode::Area,
         &mut warnings,
     )?;
 
@@ -135,16 +186,123 @@ pub(crate) fn area_tls(
     })
 }
 
-/// `ValidateInputs`, for what the enums do not already guarantee. The checks
-/// are written so that NaN fails them.
-fn validate_inputs(
-    p: &AreaParams,
+/// `ITM_P2P_TLS_Ex`, with the percentages already checked to be what TLS
+/// takes.
+pub(crate) fn p2p_tls(
+    params: &P2pParams,
     time: f64,
     location: f64,
     situation: f64,
+) -> Result<Loss, Error> {
+    let p = params;
+    let mut warnings = Warnings::empty();
+
+    // initial input validation check - some validation occurs later in calculations
+    validate_inputs(
+        [p.tx_height_m, p.rx_height_m],
+        p.n_0,
+        p.frequency_mhz,
+        p.epsilon,
+        p.sigma,
+        [time, location, situation],
+        &mut warnings,
+    )?;
+
+    // Not in NTIA's, which reads whatever the PFL says: a path of at least one
+    // interval, of a length that is a length.
+    let intervals = p.profile.len().wrapping_sub(1);
+    if p.profile.len() < 2
+        || i32::try_from(intervals).is_err()
+        || !(p.resolution_m > 0.0 && p.resolution_m.is_finite())
+    {
+        return Err(Error::PathDistance);
+    }
+    let pfl = Pfl {
+        np: intervals as f64,
+        xi: p.resolution_m,
+        z: p.profile,
+    };
+    let f_mhz = p.frequency_mhz;
+
+    let d_km = (pfl.np * pfl.xi) / 1000.0;
+
+    let np = pfl.np(); // number of points in the pfl
+
+    // compute the average path height, ignoring first and last 10%
+    let p10 = (0.1 * f64::from(np)) as i32; // 10% of np
+    let mut h_sys = 0.0; // Height of the system above mean sea level
+    for i in p10..=np - p10 {
+        h_sys += pfl.at(i);
+    }
+    h_sys /= f64::from(np - 2 * p10 + 1);
+
+    let (z_g, gamma_e, n_s) =
+        initialize_point_to_point(f_mhz, h_sys, p.n_0, p.polarization, p.epsilon, p.sigma);
+
+    let h_meter = [p.tx_height_m, p.rx_height_m];
+    let (theta_hzn, d_hzn, h_e, delta_h, d_meter) = quick_pfl(pfl, gamma_e, h_meter);
+
+    let (a_ref, mode) = longley_rice(
+        theta_hzn,
+        f_mhz,
+        z_g,
+        d_hzn,
+        h_e,
+        gamma_e,
+        n_s,
+        delta_h,
+        h_meter,
+        d_meter,
+        Mode::PointToPoint,
+        &mut warnings,
+    )?;
+
+    let a_fs = free_space_loss(d_meter, f_mhz);
+    let loss_db = variability(
+        time,
+        location,
+        situation,
+        h_e,
+        delta_h,
+        f_mhz,
+        d_meter,
+        a_ref,
+        p.climate as usize,
+        p.variability,
+        &mut warnings,
+    ) + a_fs;
+
+    Ok(Loss {
+        loss_db,
+        warnings,
+        intermediate: IntermediateValues {
+            theta_hzn,
+            d_hzn_m: d_hzn,
+            h_e_m: h_e,
+            n_s,
+            delta_h_m: delta_h,
+            a_ref_db: a_ref,
+            a_fs_db: a_fs,
+            d_km,
+            mode,
+        },
+    })
+}
+
+/// `ValidateInputs`, for what the enums do not already guarantee. The checks
+/// are written so that NaN fails them. The percentages are time, location
+/// and situation.
+fn validate_inputs(
+    h_meter: [f64; 2],
+    n_0: f64,
+    f_mhz: f64,
+    epsilon: f64,
+    sigma: f64,
+    percentages: [f64; 3],
     warnings: &mut Warnings,
 ) -> Result<(), Error> {
-    let (h_tx, h_rx) = (p.tx_height_m, p.rx_height_m);
+    let [h_tx, h_rx] = h_meter;
+    let [time, location, situation] = percentages;
     if !(1.0..=1000.0).contains(&h_tx) {
         *warnings |= Warnings::TX_TERMINAL_HEIGHT;
     }
@@ -157,20 +315,20 @@ fn validate_inputs(
     if !(0.5..=3000.0).contains(&h_rx) {
         return Err(Error::RxTerminalHeight);
     }
-    if !(250.0..=400.0).contains(&p.n_0) {
+    if !(250.0..=400.0).contains(&n_0) {
         return Err(Error::Refractivity);
     }
-    let f = p.frequency_mhz;
+    let f = f_mhz;
     if !(40.0..=10000.0).contains(&f) {
         *warnings |= Warnings::FREQUENCY;
     }
     if !(20.0..=20000.0).contains(&f) {
         return Err(Error::Frequency);
     }
-    if !(p.epsilon >= 1.0 && p.epsilon.is_finite()) {
+    if !(epsilon >= 1.0 && epsilon.is_finite()) {
         return Err(Error::Epsilon);
     }
-    if !(p.sigma > 0.0 && p.sigma.is_finite()) {
+    if !(sigma > 0.0 && sigma.is_finite()) {
         return Err(Error::Sigma);
     }
     let open_percentage = |v: f64| v > 0.0 && v < 100.0;
@@ -186,11 +344,13 @@ fn validate_inputs(
     Ok(())
 }
 
-/// `InitializePointToPoint` with the path at sea level, as area mode calls
-/// it: returns the complex ground impedance, the curvature of the effective
-/// earth and the surface refractivity.
+/// `InitializePointToPoint`: returns the complex ground impedance, the
+/// curvature of the effective earth and the surface refractivity. `h_sys` is
+/// the average height of the path above mean sea level; area mode calls it
+/// with the path at sea level.
 fn initialize_point_to_point(
     f_mhz: f64,
+    h_sys_meter: f64,
     n_0: f64,
     pol: Polarization,
     epsilon: f64,
@@ -199,8 +359,12 @@ fn initialize_point_to_point(
     // gamma_a is the curvature of the actual earth, ~1 / 6370 km
     const GAMMA_A: f64 = 157e-9;
 
-    // With h_sys = 0 there is no scaling of the refractivity [TN101, Eq 4.3].
-    let n_s = n_0;
+    // scale the refractivity based on the elevation above mean sea level
+    let n_s = if h_sys_meter == 0.0 {
+        n_0
+    } else {
+        n_0 * (-h_sys_meter / 9460.0).exp() // [TN101, Eq 4.3]
+    };
 
     // gamma_e is the curvature of the effective earth
     let gamma_e = GAMMA_A * (1.0 - 0.04665 * (n_s / 179.3).exp()); // [TN101, Eq 4.4], reworked
@@ -256,6 +420,213 @@ fn initialize_area(
     (h_e, d_hzn, theta_hzn)
 }
 
+/// `QuickPfl`: the horizon angles and distances, the effective heights, the
+/// terrain irregularity parameter and the path distance, from the profile.
+#[allow(clippy::type_complexity)]
+fn quick_pfl(
+    pfl: Pfl,
+    gamma_e: f64,
+    h_meter: [f64; 2],
+) -> ([f64; 2], [f64; 2], [f64; 2], f64, f64) {
+    let mut h_e = [0.0; 2];
+
+    let d_meter = pfl.np * pfl.xi;
+    let np = pfl.np();
+
+    let a_e = 1.0 / gamma_e; // effective earth radius
+
+    let (mut theta_hzn, mut d_hzn) = find_horizons(pfl, a_e, h_meter);
+
+    // "In our own work we have sometimes said that consideration of terrain elevations should begin at a point about 15 times the tower height"
+    //      - [Hufford, 1982] Page 25
+    let d_start = min(15.0 * h_meter[0], 0.1 * d_hzn[0]); // take lesser: 10% of horizon distance or 15x terminal height
+    let d_end = d_meter - min(15.0 * h_meter[1], 0.1 * d_hzn[1]); // << ditto, but measured from the far end of the link >>
+
+    let delta_h = compute_delta_h(pfl, d_start, d_end);
+
+    if d_hzn[0] + d_hzn[1] > 1.5 * d_meter {
+        // The combined horizon distance is at least 50% larger than the total path distance
+        //  -> so we are well within the line-of-sight range
+        let (fit_tx, fit_rx) = linear_least_squares_fit(pfl, d_start, d_end);
+
+        h_e[0] = h_meter[0] + dim(pfl.at(0), fit_tx);
+        h_e[1] = h_meter[1] + dim(pfl.at(np), fit_rx);
+
+        for i in 0..2 {
+            d_hzn[i] =
+                (2.0 * h_e[i] * a_e).sqrt() * (-0.07 * (delta_h / max(h_e[i], 5.0)).sqrt()).exp();
+        }
+
+        let combined_horizons = d_hzn[0] + d_hzn[1];
+        if combined_horizons <= d_meter {
+            let q = pow2(d_meter / combined_horizons);
+            for i in 0..2 {
+                h_e[i] *= q;
+                d_hzn[i] = (2.0 * h_e[i] * a_e).sqrt()
+                    * (-0.07 * (delta_h / max(h_e[i], 5.0)).sqrt()).exp();
+            }
+        }
+
+        for i in 0..2 {
+            let q = (2.0 * h_e[i] * a_e).sqrt();
+            theta_hzn[i] = (0.65 * delta_h * (q / d_hzn[i] - 1.0) - 2.0 * h_e[i]) / q;
+        }
+    } else {
+        let (fit_tx, _) = linear_least_squares_fit(pfl, d_start, 0.9 * d_hzn[0]);
+        h_e[0] = h_meter[0] + dim(pfl.at(0), fit_tx);
+
+        let (_, fit_rx) = linear_least_squares_fit(pfl, d_meter - 0.9 * d_hzn[1], d_end);
+        h_e[1] = h_meter[1] + dim(pfl.at(np), fit_rx);
+    }
+
+    (theta_hzn, d_hzn, h_e, delta_h, d_meter)
+}
+
+/// `FindHorizons`: the radio horizon angles and distances of the terminals.
+fn find_horizons(pfl: Pfl, a_e_meter: f64, h_meter: [f64; 2]) -> ([f64; 2], [f64; 2]) {
+    let np = pfl.np();
+    let xi = pfl.xi;
+
+    let d_meter = pfl.np * pfl.xi;
+
+    // compute radials (ignore radius of earth since it cancels out in the later math)
+    let z_tx = pfl.at(0) + h_meter[0];
+    let z_rx = pfl.at(np) + h_meter[1];
+
+    // set the terminal horizon angles as if the terminals are line-of-sight
+    // [TN101, Eq 6.15]
+    let mut theta_hzn = [
+        (z_rx - z_tx) / d_meter - d_meter / (2.0 * a_e_meter),
+        -(z_rx - z_tx) / d_meter - d_meter / (2.0 * a_e_meter),
+    ];
+    let mut d_hzn = [d_meter, d_meter];
+
+    let mut d_tx = 0.0;
+    let mut d_rx = d_meter;
+
+    for i in 1..np {
+        d_tx += xi;
+        d_rx -= xi;
+
+        let theta_tx = (pfl.at(i) - z_tx) / d_tx - d_tx / (2.0 * a_e_meter);
+        let theta_rx = -(z_rx - pfl.at(i)) / d_rx - d_rx / (2.0 * a_e_meter);
+
+        if theta_tx > theta_hzn[0] {
+            theta_hzn[0] = theta_tx;
+            d_hzn[0] = d_tx;
+        }
+
+        if theta_rx > theta_hzn[1] {
+            theta_hzn[1] = theta_rx;
+            d_hzn[1] = d_rx;
+        }
+    }
+    (theta_hzn, d_hzn)
+}
+
+/// `ComputeDeltaH`: the terrain irregularity parameter, the interdecile range
+/// of the heights about a straight line fitted to the profile between the
+/// two distances, resampled at no more than 245 points.
+fn compute_delta_h(pfl: Pfl, d_start_meter: f64, d_end_meter: f64) -> f64 {
+    let mut s = [0.0; 245]; // Temp pfl data array, but its first two values
+    let np = pfl.np();
+    let mut x_start = d_start_meter / pfl.xi; // index to start considering terrain points
+    let mut x_end = d_end_meter / pfl.xi; // index to stop considering terrain points
+
+    // if there are less than 2 terrain points, return delta_h = 0
+    if x_end - x_start < 2.0 {
+        return 0.0;
+    }
+
+    let mut p10 = (0.1 * (x_end - x_start + 8.0)) as i32;
+    p10 = min_i(max_i(4, p10), 25); // 10% index
+
+    let n = 10 * p10 - 5;
+    let p90 = n - p10; // 90% index
+
+    let np_s = f64::from(n - 1);
+
+    x_end = (x_end - x_start) / np_s;
+    let mut i = x_start as i32;
+    // NTIA's float(i + 1.0): through a float, exact for any index there is.
+    x_start -= (f64::from(i) + 1.0) as f32 as f64;
+
+    for value in s.iter_mut().take(n as usize) {
+        while x_start > 0.0 && (i + 1) < np {
+            x_start -= 1.0;
+            i += 1;
+        }
+
+        *value = pfl.at(i + 1) + (pfl.at(i + 1) - pfl.at(i)) * x_start;
+        x_start += x_end;
+    }
+
+    let samples = Pfl {
+        np: np_s,
+        xi: 1.0,
+        z: &s[..n as usize],
+    };
+    let (mut fit_y1, mut fit_y2) = linear_least_squares_fit(samples, 0.0, np_s);
+    fit_y2 = (fit_y2 - fit_y1) / np_s;
+
+    // compute the difference between fitted line and actual data
+    let mut diffs = [0.0; 245];
+    let diffs = &mut diffs[..n as usize];
+    for (diff, value) in diffs.iter_mut().zip(&s) {
+        *diff = value - fit_y1;
+        fit_y1 += fit_y2;
+    }
+
+    // NTIA picks them with nth_element and greater<double>: the p10-th and the
+    // (p90 + 1)-th largest, which a sort from the largest down puts there too.
+    diffs.sort_unstable_by(|a, b| b.total_cmp(a));
+    let q10 = diffs[(p10 - 1) as usize];
+    let q90 = diffs[p90 as usize];
+
+    let delta_h_d_meter = q10 - q90;
+
+    // [ERL 79-ITS 67, Eqn 3], inverted
+    delta_h_d_meter / (1.0 - 0.8 * (-(d_end_meter - d_start_meter) / 50e3).exp())
+}
+
+/// `LinearLeastSquaresFit`: the heights at the two ends of the profile of the
+/// straight line fitted to it between the two distances.
+fn linear_least_squares_fit(pfl: Pfl, d_start: f64, d_end: f64) -> (f64, f64) {
+    let np = pfl.np();
+
+    let mut i_start = dim(d_start / pfl.xi, 0.0) as i32;
+    let mut i_end = np - dim(f64::from(np), d_end / pfl.xi) as i32;
+
+    if i_end <= i_start {
+        i_start = dim(f64::from(i_start), 1.0) as i32;
+        i_end = np - dim(f64::from(np), f64::from(i_end) + 1.0) as i32;
+    }
+
+    let x_length = f64::from(i_end - i_start);
+
+    let mut mid_shifted_index = -0.5 * x_length;
+    let mid_shifted_end = f64::from(i_end) + mid_shifted_index;
+
+    let mut sum_y = 0.5 * (pfl.at(i_start) + pfl.at(i_end));
+    let mut scaled_sum_y = 0.5 * (pfl.at(i_start) - pfl.at(i_end)) * mid_shifted_index;
+
+    let mut i = 2;
+    while f64::from(i) <= x_length {
+        i_start += 1;
+        mid_shifted_index += 1.0;
+        sum_y += pfl.at(i_start);
+        scaled_sum_y += pfl.at(i_start) * mid_shifted_index;
+        i += 1;
+    }
+
+    sum_y /= x_length;
+    scaled_sum_y = scaled_sum_y * 12.0 / ((x_length * x_length + 2.0) * x_length);
+
+    let fit_y1 = sum_y - scaled_sum_y * mid_shifted_end;
+    let fit_y2 = sum_y + scaled_sum_y * (f64::from(np) - mid_shifted_end);
+    (fit_y1, fit_y2)
+}
+
 /// `LongleyRice`: the reference attenuation, the loss relative to free space
 /// before any variability, and the mode of propagation it comes from.
 #[allow(clippy::too_many_arguments)]
@@ -270,6 +641,7 @@ fn longley_rice(
     delta_h: f64,
     h_meter: [f64; 2],
     d_meter: f64,
+    operation: Mode,
     warnings: &mut Warnings,
 ) -> Result<(f64, PropagationMode), Error> {
     // effective earth radius
@@ -340,7 +712,7 @@ fn longley_rice(
     // Compute the diffraction loss at the two distances
     let diffraction = |d: f64| {
         diffraction_loss(
-            d, d_hzn, h_e, z_g, a_e, delta_h, h_meter, theta_los, d_sml, f_mhz,
+            d, d_hzn, h_e, z_g, a_e, delta_h, h_meter, operation, theta_los, d_sml, f_mhz,
         )
     };
     let a_3 = diffraction(d_3);
@@ -553,6 +925,7 @@ fn diffraction_loss(
     a_e: f64,
     delta_h: f64,
     h_meter: [f64; 2],
+    mode: Mode,
     theta_los: f64,
     d_sml: f64,
     f_mhz: f64,
@@ -580,10 +953,13 @@ fn diffraction_loss(
     // compute the weighting factor in the following calculations
     let delta_h_d = terrain_roughness(d_meter, delta_h);
 
-    // Area mode: NTIA adds 10 to q here only in point-to-point mode
-    // (for low antennas with known path parameters, C ~= 10 [ERL 79-ITS 67, page 3-8]).
-    let q = h_meter[0] * h_meter[1];
+    let mut q = h_meter[0] * h_meter[1];
     let qk = h_e[0] * h_e[1] - q;
+
+    // For low antennas with known path parameters, C ~= 10 [ERL 79-ITS 67, page 3-8]
+    if mode == Mode::PointToPoint {
+        q += 10.0;
+    }
 
     let term1 = (1.0 + qk / q).sqrt(); // square root term in [ERL 79-ITS 67, Eqn 3.23]
 
