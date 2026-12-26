@@ -109,6 +109,7 @@ pub use warnings::Warnings;
 
 /// The outcome of a prediction.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Loss {
     /// The basic transmission loss, in dB, for the quantiles asked.
     pub loss_db: f64,
@@ -120,6 +121,7 @@ pub struct Loss {
 
 /// The values NTIA's `_Ex` entry points hand back besides the loss.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct IntermediateValues {
     /// Horizon elevation angles of the transmitter and receiver, in radians.
     pub theta_hzn: [f64; 2],
