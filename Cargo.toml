@@ -2,7 +2,7 @@
 name = "longley-rice"
 description = "The ITS Irregular Terrain Model (ITM, Longley-Rice) in area and point-to-point modes, ported from NTIA's reference implementation"
 readme = "README.md"
-version = "0.2.0"
+version = "1.0.0"
 edition = "2024"
 # The oldest Rust that edition 2024 allows, which it is tested with.
 rust-version = "1.85"
